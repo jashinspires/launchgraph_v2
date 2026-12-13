@@ -38,10 +38,16 @@ export const settings = {
   JIRA_EMAIL: process.env.JIRA_EMAIL || undefined,
   JIRA_DOMAIN: process.env.JIRA_DOMAIN || "launchgraph.atlassian.net",
 
-  // Decisioner Settings
+  // Decisioner & AI Generation Settings
   JUDGMENT_BACKEND: process.env.JUDGMENT_BACKEND || "deterministic",
-  MODEL_NAME: process.env.MODEL_NAME || "claude-opus-5",
+  MODEL_NAME: process.env.MODEL_NAME || "gemini-4-hydrogen",
+  EMBEDDING_MODEL: process.env.EMBEDDING_MODEL || "gemini-embedding-2",
   K_SAMPLES: parseInt(process.env.K_SAMPLES || "3", 10),
   MAX_EVIDENCE_TOKENS: parseInt(process.env.MAX_EVIDENCE_TOKENS || "12000", 10),
+  GEMINI_API_KEY: process.env.GEMINI_API_KEY || undefined,
   ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY || undefined,
+  A2A_RATE_LIMIT_PER_MIN: parseInt(
+    process.env.A2A_RATE_LIMIT_PER_MIN || "60",
+    10
+  ),
 };

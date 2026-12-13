@@ -3,6 +3,7 @@ import { Blocks, Moon, RotateCcw, Sun } from "lucide-react";
 import { api } from "./api";
 import { ExtensionBundleModal } from "./components/ExtensionBundleModal";
 import { LintersWorkspace } from "./components/LintersView";
+import { MemoryA2AWorkspace } from "./components/MemoryA2AView";
 import {
   LastSimulationResult,
   PreFlightFormState,
@@ -10,15 +11,27 @@ import {
 } from "./components/PreFlightView";
 import { ReviewWorkspace } from "./components/ReviewView";
 import type {
+  A2AApiKey,
+  A2ARequestLog,
+  A2AScope,
+  AssetType,
+  BrandEvolutionSuggestion,
   BrandProfile,
   CandidateDetailResponse,
+  EvalSuiteRun,
   ExtensionManifestInfo,
   LaunchCandidateSummary,
+  LaunchRecord,
+  Mem0Edge,
+  Mem0Fact,
+  Mem0Node,
+  Mem0Operation,
   PreFlightReport,
+  RetractionEntry,
   TriageItem,
 } from "./types";
 
-type ActiveStep = "preflight" | "review" | "linters";
+type ActiveStep = "preflight" | "review" | "linters" | "memory";
 
 const INITIAL_PREFLIGHT_FORM: PreFlightFormState = {
   source: "GITHUB",
@@ -57,6 +70,28 @@ export function App() {
   const [brandProfile, setBrandProfile] = useState<BrandProfile | null>(null);
   const [lintBusy, setLintBusy] = useState(false);
   const [lintError, setLintError] = useState<string | null>(null);
+  const [finalizeSuccess, setFinalizeSuccess] = useState<{
+    record_id: string;
+    snapshot_hash: string;
+    mem0_operation: string;
+    edges_created: number;
+  } | null>(null);
+
+  // Step 4: Memory, A2A & Evals State
+  const [launchRecords, setLaunchRecords] = useState<LaunchRecord[]>([]);
+  const [retractions, setRetractions] = useState<RetractionEntry[]>([]);
+  const [mem0Nodes, setMem0Nodes] = useState<Mem0Node[]>([]);
+  const [mem0Edges, setMem0Edges] = useState<Mem0Edge[]>([]);
+  const [mem0Facts, setMem0Facts] = useState<Mem0Fact[]>([]);
+  const [mem0Operations, setMem0Operations] = useState<Mem0Operation[]>([]);
+  const [brandSuggestions, setBrandSuggestions] = useState<
+    BrandEvolutionSuggestion[]
+  >([]);
+  const [a2aKeys, setA2aKeys] = useState<A2AApiKey[]>([]);
+  const [a2aLogs, setA2aLogs] = useState<A2ARequestLog[]>([]);
+  const [evalRun, setEvalRun] = useState<EvalSuiteRun | null>(null);
+  const [step4Busy, setStep4Busy] = useState(false);
+  const [step4Error, setStep4Error] = useState<string | null>(null);
 
   // VS Code Extension Modal
   const [extModalOpen, setExtModalOpen] = useState(false);
@@ -69,14 +104,38 @@ export function App() {
   const loadWorkspaceData = useCallback(
     async (preferredCandidateId?: string | null) => {
       try {
-        const [triageRes, candRes, brandRes] = await Promise.all([
+        const [
+          triageRes,
+          candRes,
+          brandRes,
+          launchesRes,
+          mem0Res,
+          keysRes,
+          logsRes,
+          evalRes,
+        ] = await Promise.all([
           api.listTriage(),
           api.listCandidates(tierFilter),
           api.getBrandProfile(),
+          api.listLaunches(),
+          api.getMem0Graph(),
+          api.listA2AKeys(),
+          api.listA2ALogs(),
+          api.getLatestEval(),
         ]);
         setTriageItems(triageRes.items);
         setCandidates(candRes.items);
         setBrandProfile(brandRes);
+        setLaunchRecords(launchesRes.records);
+        setRetractions(launchesRes.retractions);
+        setMem0Nodes(mem0Res.nodes);
+        setMem0Edges(mem0Res.edges);
+        setMem0Facts(mem0Res.facts);
+        setMem0Operations(mem0Res.operations);
+        setBrandSuggestions(mem0Res.brand_suggestions);
+        setA2aKeys(keysRes.keys);
+        setA2aLogs(logsRes.logs);
+        setEvalRun(evalRes.eval_run);
 
         const targetId =
           preferredCandidateId !== undefined
@@ -120,6 +179,7 @@ export function App() {
     setSelectedCandidateId(candidateId);
     setReviewError(null);
     setLintError(null);
+    setFinalizeSuccess(null);
     try {
       const detail = await api.getCandidateDetail(candidateId);
       setSelectedDetail(detail);
@@ -286,6 +346,22 @@ export function App() {
     }
   };
 
+  const handleEvaluateWithGemini = async () => {
+    if (!selectedCandidateId) return;
+    setReviewBusyId("gemini-eval");
+    setReviewError(null);
+    try {
+      await api.evaluateWithGemini(selectedCandidateId);
+      await loadWorkspaceData(selectedCandidateId);
+    } catch (err) {
+      setReviewError(
+        err instanceof Error ? err.message : "Gemini evaluation failed."
+      );
+    } finally {
+      setReviewBusyId(null);
+    }
+  };
+
   const handleGenerateDrafts = async () => {
     if (!selectedCandidateId) return;
     setLintBusy(true);
@@ -357,6 +433,178 @@ export function App() {
     }
   };
 
+  const handleGenerateDraftWithAI = async (assetType: AssetType) => {
+    if (!selectedCandidateId) return;
+    setLintBusy(true);
+    setLintError(null);
+    try {
+      const res = await api.generateDraftWithAI(selectedCandidateId, assetType);
+      await loadWorkspaceData(selectedCandidateId);
+      setSelectedDraftId(res.draft.id);
+    } catch (err) {
+      setLintError(
+        err instanceof Error ? err.message : "Gemini 6-block draft generation failed."
+      );
+    } finally {
+      setLintBusy(false);
+    }
+  };
+
+  const handleVerifyClaims = async (
+    draftId: string,
+    mode: "deterministic" | "gemini"
+  ) => {
+    setLintBusy(true);
+    setLintError(null);
+    try {
+      await api.verifyDraftClaims(draftId, mode);
+      await loadWorkspaceData(selectedCandidateId);
+    } catch (err) {
+      setLintError(
+        err instanceof Error ? err.message : "Claim verification failed."
+      );
+    } finally {
+      setLintBusy(false);
+    }
+  };
+
+  const handleFinalizeLaunch = async (embargoDate: string | null) => {
+    if (!selectedCandidateId) return;
+    setLintBusy(true);
+    setLintError(null);
+    setFinalizeSuccess(null);
+    try {
+      const res = await api.finalizeCandidate(
+        selectedCandidateId,
+        "pmm-lead",
+        embargoDate
+      );
+      setFinalizeSuccess({
+        record_id: res.record.id,
+        snapshot_hash: res.record.snapshot_hash,
+        mem0_operation: res.mem0_operation,
+        edges_created: res.edges_created,
+      });
+      await loadWorkspaceData(selectedCandidateId);
+    } catch (err) {
+      setLintError(
+        err instanceof Error ? err.message : "Finalization blocked."
+      );
+    } finally {
+      setLintBusy(false);
+    }
+  };
+
+  const handleRetractLaunch = async (recordId: string, reason: string) => {
+    setStep4Busy(true);
+    setStep4Error(null);
+    try {
+      await api.retractLaunch(recordId, reason, "pmm-lead");
+      await loadWorkspaceData(selectedCandidateId);
+    } catch (err) {
+      setStep4Error(
+        err instanceof Error ? err.message : "Failed to retract launch."
+      );
+    } finally {
+      setStep4Busy(false);
+    }
+  };
+
+  const handleApplyBrandSuggestion = async (
+    suggestion: BrandEvolutionSuggestion
+  ) => {
+    if (!brandProfile) return;
+    setStep4Busy(true);
+    setStep4Error(null);
+    try {
+      if (suggestion.category === "voice_tone") {
+        await api.updateBrandProfile({ voice_tone: suggestion.suggested_value });
+      } else if (suggestion.category === "codenames") {
+        const next = Array.from(
+          new Set([...brandProfile.codenames, suggestion.suggested_value])
+        );
+        await api.updateBrandProfile({ codenames: next });
+      } else if (suggestion.category === "competitors") {
+        const next = Array.from(
+          new Set([...brandProfile.competitors, suggestion.suggested_value])
+        );
+        await api.updateBrandProfile({ competitors: next });
+      } else {
+        const nextClaims = Array.from(
+          new Set([...brandProfile.disallowed_claims, suggestion.suggested_value])
+        );
+        await api.updateBrandProfile({ disallowed_claims: nextClaims });
+      }
+      await loadWorkspaceData(selectedCandidateId);
+    } catch (err) {
+      setStep4Error(
+        err instanceof Error ? err.message : "Failed to apply brand suggestion."
+      );
+    } finally {
+      setStep4Busy(false);
+    }
+  };
+
+  const handleCreateA2AKey = async (
+    name: string,
+    scopes: A2AScope[],
+    rateLimit: number
+  ): Promise<string | null> => {
+    setStep4Busy(true);
+    setStep4Error(null);
+    try {
+      const res = await api.createA2AKey(name, scopes, rateLimit);
+      await loadWorkspaceData(selectedCandidateId);
+      return res.raw_key;
+    } catch (err) {
+      setStep4Error(
+        err instanceof Error ? err.message : "Failed to create API key."
+      );
+      return null;
+    } finally {
+      setStep4Busy(false);
+    }
+  };
+
+  const handleRevokeA2AKey = async (keyId: string) => {
+    setStep4Busy(true);
+    setStep4Error(null);
+    try {
+      await api.revokeA2AKey(keyId);
+      await loadWorkspaceData(selectedCandidateId);
+    } catch (err) {
+      setStep4Error(
+        err instanceof Error ? err.message : "Failed to revoke API key."
+      );
+    } finally {
+      setStep4Busy(false);
+    }
+  };
+
+  const handleRefreshA2ALogs = async () => {
+    try {
+      const res = await api.listA2ALogs();
+      setA2aLogs(res.logs);
+    } catch {
+      // ignore background log refresh error
+    }
+  };
+
+  const handleRunEvalSuite = async () => {
+    setStep4Busy(true);
+    setStep4Error(null);
+    try {
+      const res = await api.runEvalSuite();
+      setEvalRun(res.eval_run);
+    } catch (err) {
+      setStep4Error(
+        err instanceof Error ? err.message : "Evaluation suite failed."
+      );
+    } finally {
+      setStep4Busy(false);
+    }
+  };
+
   const handleOpenExtModal = async () => {
     setExtModalOpen(true);
     if (!extManifest) {
@@ -372,6 +620,8 @@ export function App() {
   const handleResetDemo = async () => {
     setReviewError(null);
     setLintError(null);
+    setStep4Error(null);
+    setFinalizeSuccess(null);
     setPfSimResult(null);
     await api.resetDemo();
     await loadWorkspaceData(null);
@@ -433,9 +683,21 @@ export function App() {
             3. Copy &amp; Safety
           </button>
 
+          <button
+            type="button"
+            onClick={() => setActiveStep("memory")}
+            className={`border-b-2 py-4 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              activeStep === "memory"
+                ? "border-blue-600 text-slate-900 dark:text-white font-semibold"
+                : "border-transparent hover:text-slate-900 dark:hover:text-white"
+            }`}
+          >
+            4. Memory &amp; A2A ({launchRecords.length})
+          </button>
+
           <a
             href="/diagrams"
-            className="hidden sm:inline border-b-2 border-transparent py-4 hover:text-slate-900 dark:hover:text-white transition-colors whitespace-nowrap shrink-0"
+            className="hidden xl:inline border-b-2 border-transparent py-4 hover:text-slate-900 dark:hover:text-white transition-colors whitespace-nowrap shrink-0"
           >
             Diagrams
           </a>
@@ -510,6 +772,7 @@ export function App() {
             onConfirmTier={handleConfirmTier}
             onRejectCandidate={handleRejectCandidate}
             onSoftUnlink={handleSoftUnlink}
+            onEvaluateWithGemini={handleEvaluateWithGemini}
             onGoToLinters={() => setActiveStep("linters")}
           />
         )}
@@ -523,12 +786,40 @@ export function App() {
             brandProfile={brandProfile}
             busy={lintBusy}
             error={lintError}
+            finalizeSuccess={finalizeSuccess}
             onSelectCandidate={handleSelectCandidate}
             onSelectDraft={setSelectedDraftId}
             onGenerateDrafts={handleGenerateDrafts}
+            onGenerateDraftWithAI={handleGenerateDraftWithAI}
+            onVerifyClaims={handleVerifyClaims}
             onSaveDraft={handleSaveDraft}
             onOverrideWarning={handleOverrideWarning}
+            onFinalizeLaunch={handleFinalizeLaunch}
+            onGoToMemory={() => setActiveStep("memory")}
             onUpdateBrandProfile={handleUpdateBrandProfile}
+          />
+        )}
+
+        {activeStep === "memory" && (
+          <MemoryA2AWorkspace
+            records={launchRecords}
+            retractions={retractions}
+            mem0Nodes={mem0Nodes}
+            mem0Edges={mem0Edges}
+            mem0Facts={mem0Facts}
+            mem0Operations={mem0Operations}
+            brandSuggestions={brandSuggestions}
+            a2aKeys={a2aKeys}
+            a2aLogs={a2aLogs}
+            evalRun={evalRun}
+            busy={step4Busy}
+            error={step4Error}
+            onRetractLaunch={handleRetractLaunch}
+            onApplyBrandSuggestion={handleApplyBrandSuggestion}
+            onCreateA2AKey={handleCreateA2AKey}
+            onRevokeA2AKey={handleRevokeA2AKey}
+            onRefreshA2ALogs={handleRefreshA2ALogs}
+            onRunEvalSuite={handleRunEvalSuite}
           />
         )}
       </div>

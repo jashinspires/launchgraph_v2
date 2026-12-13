@@ -3,8 +3,8 @@ import {
   AlertTriangle,
   ArrowRight,
   Check,
-  CheckCircle2,
   ShieldCheck,
+  Sparkles,
   Unlink,
   X,
 } from "lucide-react";
@@ -30,6 +30,7 @@ interface ReviewWorkspaceProps {
   onConfirmTier: (tier: string, reason?: string) => void;
   onRejectCandidate: (reason: string) => void;
   onSoftUnlink: (membershipId: string, reason: string) => void;
+  onEvaluateWithGemini: () => void;
   onGoToLinters: () => void;
 }
 
@@ -49,6 +50,8 @@ const ROLE_LABELS: Record<string, string> = {
 
 function formatStatusLabel(status: string): string {
   switch (status) {
+    case "FINALIZED":
+      return "Finalized";
     case "CONFIRMED":
       return "Approved";
     case "REJECTED":
@@ -76,6 +79,7 @@ export const ReviewWorkspace: React.FC<ReviewWorkspaceProps> = ({
   onConfirmTier,
   onRejectCandidate,
   onSoftUnlink,
+  onEvaluateWithGemini,
   onGoToLinters,
 }) => {
   const [subTab, setSubTab] = useState<"perspectives" | "evidence" | "links">(
@@ -226,7 +230,7 @@ export const ReviewWorkspace: React.FC<ReviewWorkspaceProps> = ({
                       <span aria-hidden="true">·</span>
                       <span
                         className={
-                          cand.status === "CONFIRMED"
+                          cand.status === "CONFIRMED" || cand.status === "FINALIZED"
                             ? "font-medium text-emerald-600 dark:text-emerald-400"
                             : cand.status === "REJECTED" ||
                                 cand.status === "SUPPRESSED"
@@ -282,14 +286,25 @@ export const ReviewWorkspace: React.FC<ReviewWorkspaceProps> = ({
                 </h1>
               </div>
 
-              <button
-                type="button"
-                onClick={onGoToLinters}
-                className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#161B22] px-3.5 py-2 text-xs font-semibold text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                Step 3: Draft Copy &amp; Linters
-                <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
-              </button>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={busyId === "gemini-eval"}
+                  onClick={onEvaluateWithGemini}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#161B22] px-3 py-2 text-xs font-medium text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Sparkles className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" aria-hidden="true" />
+                  {busyId === "gemini-eval" ? "Running Gemini..." : "Run Gemini Consensus"}
+                </button>
+                <button
+                  type="button"
+                  onClick={onGoToLinters}
+                  className="inline-flex items-center gap-1.5 rounded-md bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-700 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  Step 3: Copy &amp; Safety
+                  <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              </div>
             </div>
 
             {error && (
@@ -517,6 +532,23 @@ export const ReviewWorkspace: React.FC<ReviewWorkspaceProps> = ({
 
               {subTab === "perspectives" && (
                 <div className="space-y-5">
+                  {latestRun && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
+                      <span>
+                        Engine:{" "}
+                        <strong className="font-mono text-slate-800 dark:text-slate-200">
+                          {latestRun.model_name}
+                        </strong>{" "}
+                        · k={latestRun.k_samples} lenses
+                      </span>
+                      <span className="font-mono tabular-nums">
+                        Consensus Agreement:{" "}
+                        <strong className="text-slate-900 dark:text-white">
+                          {Math.round((latestRun.raw_answers.agreement_score ?? 1) * 100)}%
+                        </strong>
+                      </span>
+                    </div>
+                  )}
                   <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
                     {samples.map((s) => (
                       <div

@@ -454,3 +454,281 @@ export function runPreFlightScan(params: {
     ready_for_push: redactionCount === 0 && !hasBlockerLints,
   };
 }
+
+const ASSET_MAX_CHARS: Record<AssetType, number> = {
+  X_THREAD: 280,
+  CHANGELOG: 1200,
+  RELEASE_NOTE: 1400,
+  SALES_SNIPPET: 800,
+  LINKEDIN: 1300,
+  EMAIL: 2200,
+  SUPPORT_FAQ: 2500,
+  INTERNAL_BRIEF: 3000,
+  PRODUCT_BLOG: 5000,
+};
+
+/**
+ * Generates or rewrites a GTM Draft using the 6-Block Architecture (Brand, Audience,
+ * Evidence Pack, Facts, Constraints, + Block 6 Mem0 Dual-Retrieved Few-Shot Examples)
+ * backed by live Gemini (`gemini-4-hydrogen`), then runs all 14 safety linters.
+ */
+export async function generateDraftWithGeminiSixBlock(params: {
+  candidate_id: string;
+  asset_type: AssetType;
+}): Promise<GtmDraft> {
+  const { generateSixBlockAssetWithGemini } = await import("./ai.js");
+  const { Mem0MemoryEngine } = await import("./mem0.js");
+
+  const candidate = store.launchCandidates.get(params.candidate_id);
+  if (!candidate) {
+    throw new Error("LaunchCandidate not found.");
+  }
+  const changeEvent = store.changeEvents.get(candidate.change_event_id);
+  if (!changeEvent) {
+    throw new Error("ChangeEvent not found.");
+  }
+
+  const runs = store.decisionRuns.filter(
+    (r) => r.launch_candidate_id === candidate.id
+  );
+  const latestRun = runs[runs.length - 1];
+  const evidencePack: EvidencePack = latestRun?.evidence_pack || {
+    workspace_id: candidate.workspace_id,
+    change_event_id: changeEvent.id,
+    chunks: [
+      {
+        chunk_id: "chk_facts_001",
+        source_ref: changeEvent.anchor_ref,
+        trust_label: "INTERNAL",
+        content: `${changeEvent.title}\n${changeEvent.description || ""}`,
+        token_count: 80,
+      },
+    ],
+    total_tokens: 80,
+    context_hash: "fallback",
+  };
+
+  const fewShot = Mem0MemoryEngine.retrieveFewShotExamples({
+    workspace_id: candidate.workspace_id,
+    query: `${changeEvent.title} ${changeEvent.description || ""}`,
+    exclude_anchor_ref: changeEvent.anchor_ref,
+    limit: 3,
+  });
+
+  const isBreaking = Boolean(
+    evidencePack.chunks[0]?.content.includes("Breaking Change: True")
+  );
+  const activeTier = candidate.confirmed_tier || candidate.tier;
+
+  const generated = await generateSixBlockAssetWithGemini({
+    asset_type: params.asset_type,
+    max_chars: ASSET_MAX_CHARS[params.asset_type] || 1400,
+    title: changeEvent.title,
+    anchor_ref: changeEvent.anchor_ref,
+    tier: activeTier,
+    brand: store.brandProfile,
+    evidence_pack: evidencePack,
+    decision_reasons: candidate.reasons,
+    is_breaking: isBreaking,
+    few_shot_examples: fewShot,
+  });
+
+  const sensitivity = SensitivityDetector.scanChangeContext({
+    title: changeEvent.title,
+    description: changeEvent.description,
+  });
+  const signedRoles = new Set(candidate.domain_signoffs.map((s) => s.role));
+
+  const lintFindings = SafetyLinterEngine.runAll14Linters({
+    content: generated.content,
+    asset_type: params.asset_type,
+    citations: generated.citations,
+    brand_profile: store.brandProfile,
+    evidence_pack: evidencePack,
+    sensitivity,
+    is_breaking_change: isBreaking,
+    has_pricing_approval: signedRoles.has("gtm_vp"),
+    has_compliance_approval: signedRoles.has("compliance_officer"),
+  });
+
+  const isExternalSafe =
+    params.asset_type === "INTERNAL_BRIEF" ||
+    !SafetyLinterEngine.hasUnresolvedBlockersOrWarnings(lintFindings);
+
+  const now = new Date().toISOString();
+  let draft: GtmDraft | undefined;
+  for (const d of store.gtmDrafts.values()) {
+    if (
+      d.launch_candidate_id === candidate.id &&
+      d.asset_type === params.asset_type
+    ) {
+      draft = d;
+      break;
+    }
+  }
+
+  if (draft) {
+    draft.title = generated.title;
+    draft.content = generated.content;
+    draft.citations = generated.citations;
+    draft.lint_findings = lintFindings;
+    draft.is_external_safe = isExternalSafe;
+    draft.generation_mode = "gemini";
+    draft.few_shot_memory_ids = fewShot.map((f) => f.id);
+    draft.claim_verification = null;
+    draft.updated_at = now;
+  } else {
+    draft = {
+      id: crypto.randomUUID(),
+      workspace_id: candidate.workspace_id,
+      launch_candidate_id: candidate.id,
+      asset_type: params.asset_type,
+      title: generated.title,
+      content: generated.content,
+      citations: generated.citations,
+      lint_findings: lintFindings,
+      is_external_safe: isExternalSafe,
+      generation_mode: "gemini",
+      few_shot_memory_ids: fewShot.map((f) => f.id),
+      claim_verification: null,
+      created_at: now,
+      updated_at: now,
+    };
+    store.gtmDrafts.set(draft.id, draft);
+  }
+
+  recomputeCandidateExternalSafety(candidate);
+  persistStore();
+  return draft;
+}
+
+/**
+ * Secondary Claim Verifier (Wave 3B):
+ * Splits draft into sentences/assertions and checks each against cited EvidencePack chunks.
+ * Supports deterministic lexical/numeric grounding or live Gemini verification (`mode: "gemini"`).
+ */
+export async function verifyDraftClaims(params: {
+  draft_id: string;
+  mode?: "deterministic" | "gemini";
+}): Promise<GtmDraft> {
+  const draft = store.gtmDrafts.get(params.draft_id);
+  if (!draft) {
+    throw new Error("GtmDraft not found.");
+  }
+
+  const candidate = store.launchCandidates.get(draft.launch_candidate_id);
+  const runs = candidate
+    ? store.decisionRuns.filter((r) => r.launch_candidate_id === candidate.id)
+    : [];
+  const latestRun = runs[runs.length - 1];
+  const changeEvent = candidate
+    ? store.changeEvents.get(candidate.change_event_id)
+    : undefined;
+
+  const evidencePack: EvidencePack = latestRun?.evidence_pack || {
+    workspace_id: draft.workspace_id,
+    change_event_id: candidate?.change_event_id || "unknown",
+    chunks: [
+      {
+        chunk_id: "chk_facts_001",
+        source_ref: changeEvent?.anchor_ref || "unknown",
+        trust_label: "INTERNAL",
+        content: `${changeEvent?.title || ""}\n${changeEvent?.description || ""}`,
+        token_count: 60,
+      },
+    ],
+    total_tokens: 60,
+    context_hash: "fallback",
+  };
+
+  if (params.mode === "gemini") {
+    const { verifyDraftClaimsWithGemini } = await import("./ai.js");
+    const report = await verifyDraftClaimsWithGemini({
+      draft_content: draft.content,
+      evidence_pack: evidencePack,
+    });
+    draft.claim_verification = report;
+    draft.updated_at = new Date().toISOString();
+    persistStore();
+    return draft;
+  }
+
+  // Deterministic claim verifier: checks every sentence for citation, token overlap, and ungrounded numbers/metrics
+  const evidenceTextLower = evidencePack.chunks
+    .map((c) => c.content.toLowerCase())
+    .join(" ");
+  const validChunkIds = new Set(evidencePack.chunks.map((c) => c.chunk_id));
+
+  const sentences = draft.content
+    .split(/(?<=[.!?])\s+|\n+/)
+    .map((s) => s.replace(/^[#*\-\s]+/, "").trim())
+    .filter(
+      (s) =>
+        s.length >= 16 &&
+        !/^(subject:|hello,|best,|the launchgraph team|note:)/i.test(s)
+    )
+    .slice(0, 8);
+
+  const claims = sentences.map((sentence) => {
+    const inlineCitations = (sentence.match(/\[chk_[a-zA-Z0-9_]+\]/g) || [])
+      .map((t) => t.slice(1, -1))
+      .filter((id) => validChunkIds.has(id));
+    const citedChunks =
+      inlineCitations.length > 0
+        ? inlineCitations
+        : draft.citations.filter((id) => validChunkIds.has(id)).slice(0, 2);
+
+    // Check any quantitative metrics (% / x faster / $ price) exist in evidence
+    const metrics = sentence.match(/(\d+(?:\.\d+)?%|\$\d+(?:\.\d+)?|\d+x\s+faster)/gi) || [];
+    const ungroundedMetrics = metrics.filter(
+      (m) => !evidenceTextLower.includes(m.toLowerCase())
+    );
+
+    const words = sentence
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, " ")
+      .split(/\s+/)
+      .filter((w) => w.length >= 4);
+    const matchedWords = words.filter((w) => evidenceTextLower.includes(w));
+    const overlapRatio = words.length > 0 ? matchedWords.length / words.length : 0;
+
+    const grounded =
+      citedChunks.length > 0 && ungroundedMetrics.length === 0 && overlapRatio >= 0.3;
+
+    return {
+      claim: sentence,
+      cited_chunks: citedChunks,
+      grounded,
+      confidence: (grounded && overlapRatio >= 0.55
+        ? "high"
+        : grounded
+          ? "medium"
+          : "low") as "high" | "medium" | "low",
+      explanation:
+        ungroundedMetrics.length > 0
+          ? `Ungrounded metric(s) not present in evidence pack: ${ungroundedMetrics.join(", ")}.`
+          : citedChunks.length === 0
+            ? "Missing evidence chunk citation."
+            : grounded
+              ? `Verified against ${citedChunks.join(", ")} (${Math.round(overlapRatio * 100)}% lexical grounding).`
+              : `Low evidence overlap (${Math.round(overlapRatio * 100)}%); confirm claim against source chunks.`,
+    };
+  });
+
+  const groundedCount = claims.filter((c) => c.grounded).length;
+  const ungroundedCount = claims.length - groundedCount;
+
+  draft.claim_verification = {
+    verified_at: new Date().toISOString(),
+    verifier_mode: "deterministic",
+    model_name: "deterministic-claim-verifier-v1",
+    total_claims: claims.length,
+    grounded_claims: groundedCount,
+    ungrounded_claims: ungroundedCount,
+    passed: ungroundedCount === 0,
+    claims,
+  };
+  draft.updated_at = new Date().toISOString();
+  persistStore();
+  return draft;
+}

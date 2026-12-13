@@ -1,11 +1,24 @@
 import type {
+  A2AApiKey,
+  A2ARequestLog,
+  A2AScope,
   AssetType,
+  BrandEvolutionSuggestion,
   BrandProfile,
   CandidateDetailResponse,
+  ClaimVerificationReport,
+  EvalSuiteRun,
   ExtensionManifestInfo,
   GtmDraft,
   LaunchCandidateSummary,
+  LaunchRecord,
+  Mem0Edge,
+  Mem0Fact,
+  Mem0Node,
+  Mem0Operation,
+  Mem0SearchHit,
   PreFlightReport,
+  RetractionEntry,
   SourceType,
   TriageItem,
 } from "./types";
@@ -36,6 +49,11 @@ export const api = {
       service: string;
       version: string;
       counts: Record<string, number>;
+      ai?: {
+        gemini_configured: boolean;
+        model_name: string;
+        embedding_model: string;
+      };
     }>("/api/info"),
 
   scanPreFlight: (payload: {
@@ -113,6 +131,15 @@ export const api = {
   getCandidateDetail: (candidateId: string) =>
     requestJson<CandidateDetailResponse>(`/api/candidates/${candidateId}`),
 
+  evaluateWithGemini: (candidateId: string) =>
+    requestJson<{
+      status: string;
+      model: string;
+      candidate: LaunchCandidateSummary;
+    }>(`/api/candidates/${candidateId}/evaluate-gemini`, {
+      method: "POST",
+    }),
+
   addDomainSignoff: (
     candidateId: string,
     role: string,
@@ -160,6 +187,25 @@ export const api = {
       }
     ),
 
+  generateDraftWithAI: (candidateId: string, assetType: AssetType) =>
+    requestJson<{ status: string; model: string; draft: GtmDraft }>(
+      `/api/candidates/${candidateId}/drafts/generate-ai`,
+      {
+        method: "POST",
+        body: JSON.stringify({ asset_type: assetType }),
+      }
+    ),
+
+  verifyDraftClaims: (draftId: string, mode: "deterministic" | "gemini") =>
+    requestJson<{
+      status: string;
+      report: ClaimVerificationReport;
+      draft: GtmDraft;
+    }>(`/api/drafts/${draftId}/verify`, {
+      method: "POST",
+      body: JSON.stringify({ mode }),
+    }),
+
   updateDraft: (draftId: string, content: string, citations?: string[]) =>
     requestJson<{ status: string; draft: GtmDraft }>(`/api/drafts/${draftId}`, {
       method: "PUT",
@@ -174,6 +220,115 @@ export const api = {
         body: JSON.stringify({ rule_code: ruleCode, reason }),
       }
     ),
+
+  finalizeCandidate: (
+    candidateId: string,
+    finalizedBy: string,
+    embargoDate?: string | null
+  ) =>
+    requestJson<{
+      status: string;
+      record: LaunchRecord;
+      mem0_operation: string;
+      mem0_fact_id: string;
+      edges_created: number;
+    }>(`/api/candidates/${candidateId}/finalize`, {
+      method: "POST",
+      body: JSON.stringify({
+        finalized_by: finalizedBy,
+        embargo_date: embargoDate || null,
+      }),
+    }),
+
+  listLaunches: () =>
+    requestJson<{ records: LaunchRecord[]; retractions: RetractionEntry[] }>(
+      "/api/launches"
+    ),
+
+  retractLaunch: (recordId: string, reason: string, retractedBy = "pmm-lead") =>
+    requestJson<{
+      status: string;
+      record: LaunchRecord;
+      retraction: RetractionEntry;
+    }>(`/api/launches/${recordId}/retract`, {
+      method: "POST",
+      body: JSON.stringify({ reason, retracted_by: retractedBy }),
+    }),
+
+  getMem0Graph: () =>
+    requestJson<{
+      nodes: Mem0Node[];
+      edges: Mem0Edge[];
+      facts: Mem0Fact[];
+      operations: Mem0Operation[];
+      brand_suggestions: BrandEvolutionSuggestion[];
+    }>("/api/mem0/graph"),
+
+  searchMem0: (q: string, limit = 5) =>
+    requestJson<{
+      query: string;
+      latency_ms: number;
+      count: number;
+      results: Mem0SearchHit[];
+    }>(`/api/mem0/search?q=${encodeURIComponent(q)}&limit=${limit}`),
+
+  listA2AKeys: () =>
+    requestJson<{ keys: A2AApiKey[]; available_scopes: A2AScope[] }>(
+      "/api/a2a/keys"
+    ),
+
+  createA2AKey: (name: string, scopes: A2AScope[], rateLimitPerMin = 60) =>
+    requestJson<{ api_key: A2AApiKey; raw_key: string }>("/api/a2a/keys", {
+      method: "POST",
+      body: JSON.stringify({
+        name,
+        scopes,
+        rate_limit_per_min: rateLimitPerMin,
+      }),
+    }),
+
+  revokeA2AKey: (keyId: string) =>
+    requestJson<{ status: string; id: string }>(`/api/a2a/keys/${keyId}`, {
+      method: "DELETE",
+    }),
+
+  listA2ALogs: () =>
+    requestJson<{ logs: A2ARequestLog[] }>("/api/a2a/logs"),
+
+  testA2AEndpoint: async (params: {
+    path: string;
+    method: "GET" | "POST";
+    bearerKey?: string;
+    body?: Record<string, unknown>;
+  }): Promise<{ status: number; latency_ms: number; data: unknown }> => {
+    const started = performance.now();
+    const headers: Record<string, string> = {};
+    if (params.bearerKey && params.bearerKey.trim()) {
+      headers["Authorization"] = `Bearer ${params.bearerKey.trim()}`;
+    }
+    if (params.method === "POST") {
+      headers["Content-Type"] = "application/json";
+    }
+    const res = await fetch(params.path, {
+      method: params.method,
+      headers,
+      body: params.method === "POST" ? JSON.stringify(params.body || {}) : undefined,
+    });
+    const data = await res.json().catch(() => ({}));
+    return {
+      status: res.status,
+      latency_ms: Number((performance.now() - started).toFixed(1)),
+      data,
+    };
+  },
+
+  getLatestEval: () =>
+    requestJson<{ eval_run: EvalSuiteRun }>("/api/evals/latest"),
+
+  runEvalSuite: () =>
+    requestJson<{ eval_run: EvalSuiteRun }>("/api/evals/run", {
+      method: "POST",
+    }),
 
   getBrandProfile: () => requestJson<BrandProfile>("/api/brand"),
 

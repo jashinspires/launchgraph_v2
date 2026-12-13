@@ -11,6 +11,7 @@
     "lint": "tsc --noEmit && tsc --noEmit -p tsconfig.client.json"
   },
   "dependencies": {
+    "@google/genai": "^3.9.0",
     "@tailwindcss/vite": "^4.3.5",
     "@types/express": "^5.0.6",
     "@types/node": "^26.6.6",

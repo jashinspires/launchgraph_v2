@@ -1560,6 +1560,124 @@ export function evaluateChangeEvent(
   return { candidate, decision_run: decisionRun };
 }
 
+export async function evaluateChangeEventWithGemini(
+  changeEvent: ChangeEvent
+): Promise<{ candidate: LaunchCandidate; decision_run: DecisionRun }> {
+  const { evaluateConsensusWithGemini } = await import("./ai.js");
+
+  const memberships = store.changeMemberships.filter(
+    (m) => m.change_event_id === changeEvent.id && m.is_active
+  );
+  const sourceEventIds = memberships
+    .map((m) => m.source_event_id)
+    .filter((id): id is string => Boolean(id));
+  const sourceEvents: SourceEvent[] = sourceEventIds
+    .map((id) => store.sourceEvents.get(id))
+    .filter((se): se is SourceEvent => Boolean(se));
+
+  const facts = DeterministicFactExtractor.extractFacts(changeEvent, sourceEvents);
+  const sourceTexts = sourceEvents
+    .filter((se) => Boolean(se.raw_payload))
+    .map((se) => JSON.stringify(se.raw_payload));
+  const sensitivity = SensitivityDetector.scanChangeContext({
+    title: changeEvent.title || "",
+    description: changeEvent.description,
+    source_texts: sourceTexts,
+  });
+
+  const evidencePack = EvidencePackAssembler.assemblePack({
+    change_event: changeEvent,
+    facts,
+    sensitivity,
+    source_events: sourceEvents,
+    memberships,
+  });
+
+  const consensus = await evaluateConsensusWithGemini({
+    evidence_pack: evidencePack,
+    facts,
+    sensitivity,
+  });
+
+  const policyResult = PolicyEngine.evaluate({
+    facts,
+    sensitivity,
+    proposed_tier: consensus.consensus_tier,
+    pack: evidencePack,
+  });
+
+  const evaluatedDecision = TierEvaluator.evaluateCandidate({
+    facts,
+    sensitivity,
+    consensus,
+    policy_result: policyResult,
+  });
+
+  let candidate: LaunchCandidate | undefined;
+  for (const existing of store.launchCandidates.values()) {
+    if (existing.change_event_id === changeEvent.id) {
+      candidate = existing;
+      break;
+    }
+  }
+
+  const now = new Date().toISOString();
+  if (!candidate) {
+    const candidateId = crypto.randomUUID();
+    candidate = {
+      id: candidateId,
+      workspace_id: changeEvent.workspace_id,
+      change_event_id: changeEvent.id,
+      tier: evaluatedDecision.tier,
+      confirmed_tier: null,
+      confidence: evaluatedDecision.confidence,
+      score: evaluatedDecision.score,
+      reasons: evaluatedDecision.reasons,
+      is_external_safe: evaluatedDecision.is_external_safe,
+      safety_warnings: evaluatedDecision.safety_warnings,
+      required_approvers: evaluatedDecision.required_approvers,
+      domain_signoffs: [],
+      status: evaluatedDecision.status,
+      is_processed: false,
+      created_at: now,
+    };
+    store.launchCandidates.set(candidateId, candidate);
+  } else {
+    candidate.tier = evaluatedDecision.tier;
+    candidate.confidence = evaluatedDecision.confidence;
+    candidate.score = evaluatedDecision.score;
+    candidate.reasons = evaluatedDecision.reasons;
+    candidate.safety_warnings = evaluatedDecision.safety_warnings;
+    candidate.required_approvers = evaluatedDecision.required_approvers;
+    if (candidate.status !== "FINALIZED") {
+      candidate.status = evaluatedDecision.status;
+    }
+    recomputeCandidateExternalSafety(candidate);
+  }
+
+  const decisionRun: DecisionRun = {
+    id: crypto.randomUUID(),
+    launch_candidate_id: candidate.id,
+    model_name: "gemini-4-hydrogen",
+    k_samples: consensus.k_samples,
+    evidence_pack_tokens: evidencePack.total_tokens,
+    evidence_pack_hash: evidencePack.context_hash,
+    evidence_pack: evidencePack,
+    raw_answers: {
+      agreement_score: consensus.agreement_score,
+      consensus_answers: consensus.answers,
+      samples: consensus.raw_samples,
+    },
+    policy_hits: evaluatedDecision.policy_hits,
+    created_at: now,
+  };
+  store.decisionRuns.push(decisionRun);
+  changeEvent.is_processed = true;
+  persistStore();
+
+  return { candidate, decision_run: decisionRun };
+}
+
 export function processUnprocessedChangeEvents(limit = 10): number {
   const pending = Array.from(store.changeEvents.values())
     .filter((ch) => !ch.is_processed)

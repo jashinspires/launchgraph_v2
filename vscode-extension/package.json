@@ -43,6 +43,10 @@
       {
         "command": "launchgraph.refresh",
         "title": "LaunchGraph: Refresh Candidates & Triage"
+      },
+      {
+        "command": "launchgraph.queryMemory",
+        "title": "LaunchGraph: Search Mem0 Launch Memory"
       }
     ],
     "configuration": {

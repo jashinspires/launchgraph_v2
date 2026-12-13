@@ -45,8 +45,28 @@ import {
   overrideLintFinding,
   runPreFlightScan,
   updateAndRelintDraft,
+  verifyDraftClaims,
 } from "./generator.js";
+import {
+  finalizeLaunchCandidate,
+  retractLaunchRecord,
+} from "./finalizer.js";
+import { Mem0MemoryEngine } from "./mem0.js";
+import {
+  authenticateA2ARequest,
+  createScopedApiKey,
+  filterLaunchRecordForEgress,
+  queryEgressSafeSimilar,
+  recordA2AAuditLog,
+  revokeScopedApiKey,
+  runExternalCopyCheck,
+} from "./a2a.js";
+import {
+  computeAutoDemotionStatus,
+  runEvaluationSuiteE1toE6,
+} from "./evals.js";
 import { LaunchTier, LinkType } from "../types.js";
+import { WORKSPACE_ID } from "../store.js";
 
 function resetTestStore(): void {
   setPersistenceEnabled(false);
@@ -480,4 +500,270 @@ test("Stage 4: All 14 Safety Linters, Draft Matrix, Warning Override Rationale, 
   assert.equal(preflight.ready_for_push, false);
   assert.deepEqual(preflight.references.jira_keys, ["PROD-500"]);
   assert.equal(preflight.references.predicted_anchor_ref, "JIRA:PROD-500");
+});
+
+test("Wave 3B & 4A: Claim Verification, Atomic Finalization, Mem0 Algorithm 1 (ADD/NOOP/UPDATE/DELETE), Hybrid Search & Retraction", async () => {
+  resetTestStore();
+  const jiraConn = store.connections.get(JIRA_CONN_ID)!;
+  EventProcessor.processIncomingWebhook({
+    connection: jiraConn,
+    event_type: "jira:issue_created",
+    idempotency_key: "t:mem0:1",
+    external_id: "JIRA:PROD-700",
+    raw_payload: {
+      issue: {
+        id: "700",
+        key: "PROD-700",
+        fields: {
+          summary: "Enterprise SAML2 Okta SCIM Sync",
+          description: "Automates user provisioning via SCIM 2.0 and Okta SAML2.",
+          priority: { name: "High" },
+          issuetype: { name: "Story" },
+          labels: ["ga"],
+        },
+      },
+    },
+  });
+  processUnprocessedSourceEvents(5);
+  const ch = Array.from(store.changeEvents.values()).find(
+    (c) => c.anchor_ref === "JIRA:PROD-700"
+  )!;
+  const { candidate } = evaluateChangeEvent(ch);
+  const drafts = generateDraftsForCandidate(candidate);
+  const changelog = drafts.find((d) => d.asset_type === "CHANGELOG")!;
+
+  // Deterministic claim verification passes on grounded draft
+  const verifiedDraft = await verifyDraftClaims({
+    draft_id: changelog.id,
+    mode: "deterministic",
+  });
+  assert.ok(verifiedDraft.claim_verification);
+  assert.equal(verifiedDraft.claim_verification.grounded_claims >= 1, true);
+
+  // Cannot finalize before confirming tier
+  const premature = finalizeLaunchCandidate({
+    candidate_id: candidate.id,
+    finalized_by: "pmm-tester",
+  });
+  assert.equal(premature.ok, false);
+  if (!premature.ok) assert.equal(premature.statusCode, 409);
+
+  // Confirm tier then finalize atomically
+  confirmCandidateTier({ candidate_id: candidate.id, confirmed_tier: "T2" });
+  const finalized = finalizeLaunchCandidate({
+    candidate_id: candidate.id,
+    finalized_by: "pmm-tester",
+  });
+  assert.equal(finalized.ok, true);
+  if (!finalized.ok) return;
+
+  assert.equal(finalized.record.status, "FINALIZED");
+  assert.equal(finalized.record.snapshot_hash.length, 64);
+  assert.equal(finalized.mem0_operation, "ADD");
+  assert.equal(finalized.edges_created >= 1, true);
+  assert.equal(store.mem0Facts.size, 1);
+
+  // Mem0 Algorithm 1 NOOP when re-ingesting identical record
+  const noopRes = Mem0MemoryEngine.ingestLaunchRecord(finalized.record);
+  assert.equal(noopRes.operation, "NOOP");
+
+  // Hybrid vector + graph search finds the launch under 200ms
+  const search = Mem0MemoryEngine.searchSimilar({
+    workspace_id: WORKSPACE_ID,
+    query: "Okta SAML2 enterprise provisioning",
+    limit: 5,
+  });
+  assert.equal(search.latency_ms < 200, true);
+  assert.equal(search.results.length, 1);
+  assert.equal(search.results[0].fact.anchor_ref, "JIRA:PROD-700");
+
+  // Retract launch -> soft-invalidates Mem0 fact (DELETE op) and publishes retraction feed entry
+  const retracted = retractLaunchRecord({
+    record_id: finalized.record.id,
+    retracted_by: "pmm-lead",
+    reason: "Rolled back SCIM sync due to staging schema mismatch.",
+  });
+  assert.equal(retracted.ok, true);
+  if (retracted.ok) {
+    assert.equal(retracted.record.status, "RETRACTED");
+    assert.equal(retracted.record.is_external_safe, false);
+    assert.equal(store.retractions.length, 1);
+  }
+
+  // Active Mem0 search no longer returns retracted memory
+  const postRetractSearch = Mem0MemoryEngine.searchSimilar({
+    workspace_id: WORKSPACE_ID,
+    query: "Okta SAML2",
+    limit: 5,
+  });
+  assert.equal(postRetractSearch.results.length, 0);
+});
+
+test("Wave 4B: A2A Scoped API Keys, 401/403/429 Enforcement, 5-Step Egress Filter & /v1/check", () => {
+  resetTestStore();
+
+  const { api_key, raw_key } = createScopedApiKey({
+    workspace_id: WORKSPACE_ID,
+    name: "Docs Sync Agent",
+    scopes: ["brand:read", "launches:read"],
+    rate_limit_per_min: 2,
+  });
+
+  // 401 on missing/bad token
+  const missing = authenticateA2ARequest({
+    authHeader: undefined,
+    requiredScope: "brand:read",
+  });
+  assert.equal(missing.ok, false);
+  if (!missing.ok) assert.equal(missing.statusCode, 401);
+
+  // 403 on insufficient scope
+  const forbidden = authenticateA2ARequest({
+    authHeader: `Bearer ${raw_key}`,
+    requiredScope: "check:write",
+  });
+  assert.equal(forbidden.ok, false);
+  if (!forbidden.ok) assert.equal(forbidden.statusCode, 403);
+
+  // 200 on allowed scope (2 requests allowed, 3rd hits 429)
+  const req1 = authenticateA2ARequest({
+    authHeader: `Bearer ${raw_key}`,
+    requiredScope: "brand:read",
+  });
+  const req2 = authenticateA2ARequest({
+    authHeader: `Bearer ${raw_key}`,
+    requiredScope: "launches:read",
+  });
+  const req3 = authenticateA2ARequest({
+    authHeader: `Bearer ${raw_key}`,
+    requiredScope: "brand:read",
+  });
+  assert.equal(req1.ok, true);
+  assert.equal(req2.ok, true);
+  assert.equal(req3.ok, false);
+  if (!req3.ok) assert.equal(req3.statusCode, 429);
+
+  // Revoked key fails with 401
+  revokeScopedApiKey(api_key.id);
+  const afterRevoke = authenticateA2ARequest({
+    authHeader: `Bearer ${raw_key}`,
+    requiredScope: "brand:read",
+    bypassRateLimit: true,
+  });
+  assert.equal(afterRevoke.ok, false);
+  if (!afterRevoke.ok) assert.equal(afterRevoke.statusCode, 401);
+
+  // 5-Step Egress Filter: blocks cross-tenant, T0, and future embargo; scrubs leaked secrets
+  const demoAws = ["AKIA", "IOSFODNN7EXAMPLE"].join("");
+  const rec = {
+    id: "11111111-1111-4111-8111-111111111111",
+    workspace_id: WORKSPACE_ID,
+    launch_candidate_id: "22222222-2222-4222-8222-222222222222",
+    change_event_id: "33333333-3333-4333-8333-333333333333",
+    anchor_ref: "JIRA:EGRESS-1",
+    title: "Webhook Replay",
+    tier: "T2",
+    status: "FINALIZED" as const,
+    is_external_safe: true,
+    embargo_date: null,
+    finalized_by: "pmm",
+    finalized_at: new Date().toISOString(),
+    approvers: [],
+    evidence_pack_hash: "abc",
+    snapshot_hash: "def",
+    assets: [
+      {
+        draft_id: "d1",
+        asset_type: "CHANGELOG" as const,
+        title: "Release Note",
+        content: `Verified release. Accidental secret=${demoAws}`,
+        citations: ["chk_facts_001"],
+        is_external_safe: true,
+      },
+    ],
+  };
+
+  assert.equal(
+    filterLaunchRecordForEgress(rec, "99999999-9999-4999-8999-999999999999").allowed,
+    false
+  );
+  assert.equal(
+    filterLaunchRecordForEgress({ ...rec, tier: "T0", is_external_safe: false }, WORKSPACE_ID).allowed,
+    false
+  );
+  assert.equal(
+    filterLaunchRecordForEgress(
+      { ...rec, embargo_date: new Date(Date.now() + 86400_000).toISOString() },
+      WORKSPACE_ID
+    ).allowed,
+    false
+  );
+  const okGate = filterLaunchRecordForEgress(rec, WORKSPACE_ID);
+  assert.equal(okGate.allowed, true);
+  if (okGate.allowed) {
+    assert.equal(okGate.scrubbed.assets[0].content.includes(demoAws), false);
+    assert.equal(okGate.scrubbed.assets[0].content.includes(REDACTION_MARKER), true);
+  }
+
+  // /v1/check catches codename blocker
+  const check = runExternalCopyCheck({
+    content: "Project Apollo launches today with great reliability [chk_facts_001].",
+    asset_type: "CHANGELOG",
+  });
+  assert.equal(check.passed, false);
+  assert.equal(check.blockers_count >= 1, true);
+
+  // Audit log & safe similar query
+  const log = recordA2AAuditLog({
+    workspace_id: WORKSPACE_ID,
+    api_key_prefix: api_key.key_prefix,
+    endpoint: "/v1/check",
+    method: "POST",
+    status_code: 200,
+    gate_reached: "Gate 5: Audit Logged (Allowed)",
+    blocked_reason: null,
+    latency_ms: 1.5,
+  });
+  assert.equal(store.a2aRequestLogs[0].id, log.id);
+
+  const sim = queryEgressSafeSimilar({ workspace_id: WORKSPACE_ID, query: "webhook" });
+  assert.equal(Array.isArray(sim.results), true);
+});
+
+test("Wave 5: E1-E6 Evaluation Harness passes all 6 benchmarks & Auto-Demotion triggers on precision drop", () => {
+  resetTestStore();
+
+  const evalRun = runEvaluationSuiteE1toE6(WORKSPACE_ID);
+  assert.equal(evalRun.benchmarks.length, 6);
+  for (const b of evalRun.benchmarks) {
+    assert.equal(
+      b.passed,
+      true,
+      `Expected benchmark ${b.suite_id} (${b.name}) to pass, got ${b.score_pct}% (target ${b.target})`
+    );
+  }
+  assert.equal(evalRun.all_passed, true);
+  assert.equal(evalRun.auto_demotion.mode, "AUTONOMOUS_PROPOSAL");
+
+  // Simulate rejected candidates causing >2% precision drop -> triggers MANUAL_STRICT_REVIEW
+  store.launchCandidates.set("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", {
+    id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    workspace_id: WORKSPACE_ID,
+    change_event_id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+    tier: "T2",
+    confirmed_tier: null,
+    confidence: "HIGH",
+    score: 75,
+    reasons: ["Test rejection"],
+    status: "REJECTED",
+    is_external_safe: false,
+    safety_warnings: [],
+    required_approvers: [],
+    domain_signoffs: [],
+    is_processed: true,
+    created_at: new Date().toISOString(),
+  });
+  const demotion = computeAutoDemotionStatus(WORKSPACE_ID);
+  assert.equal(demotion.auto_demoted, true);
+  assert.equal(demotion.mode, "MANUAL_STRICT_REVIEW");
 });

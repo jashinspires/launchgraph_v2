@@ -1,5 +1,8 @@
 {
   "name": "LaunchGraph",
   "description": "Cross-Platform Webhook Ingestion, Data Normalization & Context-Linking Pipeline for GitHub, Jira, and Slack.",
-  "requestFramePermissions": []
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
 }

@@ -23,6 +23,7 @@ const NON_JIRA_PREFIXES = new Set([
   "AES",
   "RSA",
   "SOC",
+  "SOC2",
   "PCI",
   "SAML",
 ]);
@@ -115,10 +116,12 @@ export class LinkTypingEngine {
       }
     }
 
-    if (branch_name && /[A-Z][A-Z0-9]+-[0-9]+/.test(branch_name)) {
+    const branchMatch = branch_name?.match(/\b([A-Z][A-Z0-9]{1,9})-[0-9]+\b/);
+    if (branchMatch && !NON_JIRA_PREFIXES.has(branchMatch[1])) {
       return LinkType.L1_IMPLEMENTS;
     }
-    if (title && /^[A-Z][A-Z0-9]+-[0-9]+/.test(title.trim())) {
+    const titleMatch = title?.trim().match(/^([A-Z][A-Z0-9]{1,9})-[0-9]+/);
+    if (titleMatch && !NON_JIRA_PREFIXES.has(titleMatch[1])) {
       return LinkType.L1_IMPLEMENTS;
     }
 

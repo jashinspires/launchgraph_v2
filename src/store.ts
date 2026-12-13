@@ -2,14 +2,23 @@ import fs from "node:fs";
 import path from "node:path";
 import { settings } from "./config.js";
 import {
+  A2AApiKey,
+  A2ARequestLog,
   BrandProfile,
   ChangeEvent,
   ChangeMembership,
   Connection,
   DecisionRun,
+  EvalSuiteRun,
   GtmDraft,
   LaunchCandidate,
+  LaunchRecord,
   LinkSuggestion,
+  Mem0Edge,
+  Mem0Fact,
+  Mem0Node,
+  Mem0Operation,
+  RetractionEntry,
   SourceEvent,
   WebhookInboxEntry,
   Workspace,
@@ -49,6 +58,15 @@ export const store = {
   decisionRuns: [] as DecisionRun[],
   gtmDrafts: new Map<string, GtmDraft>(),
   brandProfile: { ...defaultBrandProfile } as BrandProfile,
+  launchRecords: new Map<string, LaunchRecord>(),
+  retractions: [] as RetractionEntry[],
+  mem0Nodes: new Map<string, Mem0Node>(),
+  mem0Edges: [] as Mem0Edge[],
+  mem0Facts: new Map<string, Mem0Fact>(),
+  mem0Operations: [] as Mem0Operation[],
+  a2aApiKeys: new Map<string, A2AApiKey>(),
+  a2aRequestLogs: [] as A2ARequestLog[],
+  latestEvalRun: null as EvalSuiteRun | null,
 };
 
 interface SerializedStore {
@@ -63,6 +81,15 @@ interface SerializedStore {
   decisionRuns: DecisionRun[];
   gtmDrafts: Array<[string, GtmDraft]>;
   brandProfile: BrandProfile;
+  launchRecords: Array<[string, LaunchRecord]>;
+  retractions: RetractionEntry[];
+  mem0Nodes: Array<[string, Mem0Node]>;
+  mem0Edges: Mem0Edge[];
+  mem0Facts: Array<[string, Mem0Fact]>;
+  mem0Operations: Mem0Operation[];
+  a2aApiKeys: Array<[string, A2AApiKey]>;
+  a2aRequestLogs: A2ARequestLog[];
+  latestEvalRun: EvalSuiteRun | null;
 }
 
 let persistenceEnabled = true;
@@ -89,6 +116,15 @@ export function persistStore(): void {
       decisionRuns: store.decisionRuns,
       gtmDrafts: Array.from(store.gtmDrafts.entries()),
       brandProfile: store.brandProfile,
+      launchRecords: Array.from(store.launchRecords.entries()),
+      retractions: store.retractions,
+      mem0Nodes: Array.from(store.mem0Nodes.entries()),
+      mem0Edges: store.mem0Edges,
+      mem0Facts: Array.from(store.mem0Facts.entries()),
+      mem0Operations: store.mem0Operations,
+      a2aApiKeys: Array.from(store.a2aApiKeys.entries()),
+      a2aRequestLogs: store.a2aRequestLogs.slice(-200),
+      latestEvalRun: store.latestEvalRun,
     };
     const tmpFile = `${STATE_FILE}.tmp`;
     fs.writeFileSync(tmpFile, JSON.stringify(snapshot, null, 2), "utf8");
@@ -109,6 +145,15 @@ export function clearStore(): void {
   store.launchCandidates.clear();
   store.decisionRuns.length = 0;
   store.gtmDrafts.clear();
+  store.launchRecords.clear();
+  store.retractions.length = 0;
+  store.mem0Nodes.clear();
+  store.mem0Edges.length = 0;
+  store.mem0Facts.clear();
+  store.mem0Operations.length = 0;
+  store.a2aApiKeys.clear();
+  store.a2aRequestLogs.length = 0;
+  store.latestEvalRun = null;
   store.brandProfile = {
     ...defaultBrandProfile,
     codenames: [...defaultBrandProfile.codenames],
@@ -159,6 +204,33 @@ export function initStore(loadFromDisk = true): boolean {
       }
       if (parsed.brandProfile) {
         store.brandProfile = parsed.brandProfile;
+      }
+      if (parsed.launchRecords) {
+        parsed.launchRecords.forEach(([k, v]) => store.launchRecords.set(k, v));
+      }
+      if (parsed.retractions) {
+        store.retractions.push(...parsed.retractions);
+      }
+      if (parsed.mem0Nodes) {
+        parsed.mem0Nodes.forEach(([k, v]) => store.mem0Nodes.set(k, v));
+      }
+      if (parsed.mem0Edges) {
+        store.mem0Edges.push(...parsed.mem0Edges);
+      }
+      if (parsed.mem0Facts) {
+        parsed.mem0Facts.forEach(([k, v]) => store.mem0Facts.set(k, v));
+      }
+      if (parsed.mem0Operations) {
+        store.mem0Operations.push(...parsed.mem0Operations);
+      }
+      if (parsed.a2aApiKeys) {
+        parsed.a2aApiKeys.forEach(([k, v]) => store.a2aApiKeys.set(k, v));
+      }
+      if (parsed.a2aRequestLogs) {
+        store.a2aRequestLogs.push(...parsed.a2aRequestLogs);
+      }
+      if (parsed.latestEvalRun) {
+        store.latestEvalRun = parsed.latestEvalRun;
       }
       loaded = store.workspaces.size > 0;
     } catch (err) {

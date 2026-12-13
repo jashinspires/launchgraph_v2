@@ -1,8 +1,11 @@
 import React, { useEffect, useState } from "react";
 import {
+  ArrowRight,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  FileCheck2,
+  Lock,
   RefreshCw,
   Save,
   ShieldAlert,
@@ -49,11 +52,21 @@ interface LintersWorkspaceProps {
   brandProfile: BrandProfile | null;
   busy: boolean;
   error: string | null;
+  finalizeSuccess: {
+    record_id: string;
+    snapshot_hash: string;
+    mem0_operation: string;
+    edges_created: number;
+  } | null;
   onSelectCandidate: (id: string) => void;
   onSelectDraft: (draftId: string) => void;
   onGenerateDrafts: () => void;
+  onGenerateDraftWithAI: (assetType: AssetType) => void;
+  onVerifyClaims: (draftId: string, mode: "deterministic" | "gemini") => void;
   onSaveDraft: (draftId: string, content: string) => void;
   onOverrideWarning: (draftId: string, ruleCode: string, reason: string) => void;
+  onFinalizeLaunch: (embargoDate: string | null) => void;
+  onGoToMemory: () => void;
   onUpdateBrandProfile: (next: Partial<BrandProfile>) => void;
 }
 
@@ -65,11 +78,16 @@ export const LintersWorkspace: React.FC<LintersWorkspaceProps> = ({
   brandProfile,
   busy,
   error,
+  finalizeSuccess,
   onSelectCandidate,
   onSelectDraft,
   onGenerateDrafts,
+  onGenerateDraftWithAI,
+  onVerifyClaims,
   onSaveDraft,
   onOverrideWarning,
+  onFinalizeLaunch,
+  onGoToMemory,
   onUpdateBrandProfile,
 }) => {
   const [content, setContent] = useState("");
@@ -80,6 +98,7 @@ export const LintersWorkspace: React.FC<LintersWorkspaceProps> = ({
   const [codenamesInput, setCodenamesInput] = useState("");
   const [competitorsInput, setCompetitorsInput] = useState("");
   const [claimsInput, setClaimsInput] = useState("");
+  const [embargoDate, setEmbargoDate] = useState("");
 
   useEffect(() => {
     setContent(selectedDraft?.content || "");
@@ -128,7 +147,7 @@ export const LintersWorkspace: React.FC<LintersWorkspaceProps> = ({
               id="linters-feature-select"
               value={selectedCandidateId || ""}
               onChange={(e) => onSelectCandidate(e.target.value)}
-              className="max-w-xs rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#161B22] px-3 py-2 text-xs font-medium text-slate-900 dark:text-slate-100"
+              className="max-w-md rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#161B22] px-3 py-2 text-xs font-medium text-slate-900 dark:text-slate-100"
             >
               {candidates.map((c) => (
                 <option key={c.id} value={c.id}>
@@ -144,10 +163,10 @@ export const LintersWorkspace: React.FC<LintersWorkspaceProps> = ({
               type="button"
               disabled={busy}
               onClick={onGenerateDrafts}
-              className="inline-flex items-center gap-1.5 rounded-md bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
+              className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#161B22] px-3 py-2 text-xs font-medium text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
             >
-              <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
-              {drafts.length > 0 ? "Refresh Drafts" : "Generate Drafts"}
+              <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+              {drafts.length > 0 ? "Refresh Template Drafts" : "Generate Drafts"}
             </button>
           )}
         </div>
@@ -210,45 +229,139 @@ export const LintersWorkspace: React.FC<LintersWorkspaceProps> = ({
         </div>
       ) : (
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-12 items-start">
-          {/* Left: Draft Markdown Editor */}
-          <section className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#161B22] p-5 space-y-4 lg:col-span-7">
-            <div className="flex items-center justify-between gap-4">
-              <div className="min-w-0">
-                <h2 className="text-sm font-semibold text-slate-900 dark:text-white truncate">
-                  {selectedDraft.title}
-                </h2>
-                <p className="text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
-                  {content.length} / {maxBudget} characters · Citations:{" "}
-                  {selectedDraft.citations.join(", ") || "None"}
-                </p>
+          {/* Left: Draft Markdown Editor + Finalize Launch Pack */}
+          <div className="space-y-4 lg:col-span-7">
+            <section className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#161B22] p-5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <h2 className="text-sm font-semibold text-slate-900 dark:text-white truncate">
+                    {selectedDraft.title}
+                  </h2>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+                    {content.length} / {maxBudget} chars · Mode:{" "}
+                    {selectedDraft.generation_mode === "gemini_6block"
+                      ? "Gemini 6-Block"
+                      : "Deterministic"}{" "}
+                    · Citations: {selectedDraft.citations.join(", ") || "None"}
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => onGenerateDraftWithAI(selectedDraft.asset_type)}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 dark:border-slate-700 px-3 py-2 text-xs font-medium text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <Sparkles className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" aria-hidden="true" />
+                    Draft with Gemini
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => onSaveDraft(selectedDraft.id, content)}
+                    className="inline-flex items-center gap-1.5 rounded-md bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                    {busy ? "Checking..." : "Save & Check Rules"}
+                  </button>
+                </div>
               </div>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => onSaveDraft(selectedDraft.id, content)}
-                className="inline-flex items-center gap-2 rounded-md bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-                {busy ? "Checking..." : "Save & Check Rules"}
-              </button>
-            </div>
 
-            <div className="space-y-1.5">
-              <label
-                htmlFor="draft-markdown-editor"
-                className="block text-xs font-medium text-slate-700 dark:text-slate-300"
-              >
-                Copy Editor (try adding &quot;Project Apollo&quot; or &quot;best-in-class&quot; to see blockers &amp; warnings)
-              </label>
-              <textarea
-                id="draft-markdown-editor"
-                rows={13}
-                value={content}
-                onChange={(e) => setContent(e.target.value)}
-                className="w-full rounded-md border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#0D1117] p-4 font-mono text-xs leading-relaxed text-slate-900 dark:text-slate-100 focus:border-blue-500 focus:outline-none"
-              />
-            </div>
-          </section>
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="draft-markdown-editor"
+                  className="block text-xs font-medium text-slate-700 dark:text-slate-300"
+                >
+                  Copy Editor (try adding &quot;Project Apollo&quot; or &quot;best-in-class&quot; to test blockers &amp; warnings)
+                </label>
+                <textarea
+                  id="draft-markdown-editor"
+                  rows={9}
+                  value={content}
+                  onChange={(e) => setContent(e.target.value)}
+                  className="w-full rounded-md border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#0D1117] p-4 font-mono text-xs leading-relaxed text-slate-900 dark:text-slate-100 focus:border-blue-500 focus:outline-none"
+                />
+              </div>
+            </section>
+
+            {/* Atomic Launch Pack Finalization Bar */}
+            {detail && (
+              <section className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#161B22] p-5 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
+                      Finalize Launch Pack &amp; Index to Mem0
+                    </h3>
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      Creates an immutable SHA-256 snapshot, updates Mem0 long-term memory, and publishes to the A2A API.
+                    </p>
+                  </div>
+                  <span className="font-mono text-xs text-slate-500 dark:text-slate-400">
+                    Status: <strong className="text-slate-900 dark:text-white">{detail.candidate.status}</strong>
+                  </span>
+                </div>
+
+                <div className="flex flex-wrap items-end gap-3">
+                  <div className="space-y-1">
+                    <label
+                      htmlFor="finalize-embargo-input"
+                      className="block text-[11px] font-medium text-slate-600 dark:text-slate-400"
+                    >
+                      Optional Embargo Until (ISO Date)
+                    </label>
+                    <input
+                      id="finalize-embargo-input"
+                      type="date"
+                      value={embargoDate}
+                      onChange={(e) => setEmbargoDate(e.target.value)}
+                      className="rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D1117] px-2.5 py-1.5 font-mono text-xs text-slate-900 dark:text-slate-100"
+                    />
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() =>
+                      onFinalizeLaunch(
+                        embargoDate ? new Date(`${embargoDate}T00:00:00Z`).toISOString() : null
+                      )
+                    }
+                    className="inline-flex items-center gap-1.5 rounded-md bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <Lock className="h-3.5 w-3.5" aria-hidden="true" />
+                    Finalize Launch Pack
+                  </button>
+
+                  {detail.candidate.status === "FINALIZED" && (
+                    <button
+                      type="button"
+                      onClick={onGoToMemory}
+                      className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 dark:border-slate-700 px-3 py-2 text-xs font-medium text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      Open Step 4: Memory &amp; A2A
+                      <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                  )}
+                </div>
+
+                {finalizeSuccess && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/70 dark:bg-emerald-950/20 px-3.5 py-2.5 text-xs text-emerald-800 dark:text-emerald-300">
+                    <span>
+                      Finalized snapshot <strong className="font-mono">{finalizeSuccess.snapshot_hash.slice(0, 12)}...</strong> · Mem0 op{" "}
+                      <strong className="font-mono">{finalizeSuccess.mem0_operation}</strong> ({finalizeSuccess.edges_created} graph edges)
+                    </span>
+                    <button
+                      type="button"
+                      onClick={onGoToMemory}
+                      className="font-semibold underline whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      Inspect in Step 4 →
+                    </button>
+                  </div>
+                )}
+              </section>
+            )}
+          </div>
 
           {/* Right: Clear Safety Audit & Brand Settings */}
           <section className="space-y-4 lg:col-span-5">
@@ -415,6 +528,84 @@ export const LintersWorkspace: React.FC<LintersWorkspaceProps> = ({
                   </ul>
                 )}
               </div>
+            </div>
+
+            {/* Secondary Claim Verifier Card */}
+            <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#161B22] p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="text-xs font-semibold text-slate-900 dark:text-white flex items-center gap-1.5">
+                  <FileCheck2 className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" aria-hidden="true" />
+                  Claim Verification
+                </h3>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => onVerifyClaims(selectedDraft.id, "deterministic")}
+                    className="rounded border border-slate-300 dark:border-slate-700 px-2.5 py-1 text-[11px] font-medium text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    Verify Claims
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => onVerifyClaims(selectedDraft.id, "gemini")}
+                    className="rounded border border-blue-500/40 bg-blue-600/10 px-2.5 py-1 text-[11px] font-medium text-blue-700 dark:text-blue-300 hover:bg-blue-600/20 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    Verify w/ Gemini
+                  </button>
+                </div>
+              </div>
+
+              {!selectedDraft.claim_verification ? (
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Run the secondary claim verifier to confirm every sentence in this draft maps back to cited EvidencePack chunks.
+                </p>
+              ) : (
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between text-xs font-mono tabular-nums">
+                    <span
+                      className={
+                        selectedDraft.claim_verification.passed
+                          ? "font-semibold text-emerald-600 dark:text-emerald-400"
+                          : "font-semibold text-amber-600 dark:text-amber-400"
+                      }
+                    >
+                      {selectedDraft.claim_verification.grounded_claims} /{" "}
+                      {selectedDraft.claim_verification.total_claims} claims grounded
+                    </span>
+                    <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                      {selectedDraft.claim_verification.model_name}
+                    </span>
+                  </div>
+                  <div className="divide-y divide-slate-200 dark:divide-slate-800 border-t border-slate-200 dark:border-slate-800 max-h-48 overflow-y-auto">
+                    {(selectedDraft.claim_verification.claims || []).map((c, idx) => (
+                      <div key={idx} className="py-2 text-[11px] space-y-0.5">
+                        <div className="flex items-start justify-between gap-2">
+                          <span className="text-slate-800 dark:text-slate-200 line-clamp-2">
+                            {c.claim}
+                          </span>
+                          <span
+                            className={`font-mono font-semibold shrink-0 ${
+                              c.grounded
+                                ? "text-emerald-600 dark:text-emerald-400"
+                                : "text-red-600 dark:text-red-400"
+                            }`}
+                          >
+                            {c.grounded ? "GROUNDED" : "UNVERIFIED"}
+                          </span>
+                        </div>
+                        <p className="text-slate-500 dark:text-slate-400">
+                          {c.explanation}
+                          {Array.isArray(c.cited_chunks) &&
+                            c.cited_chunks.length > 0 &&
+                            ` · [${c.cited_chunks.join(", ")}]`}
+                        </p>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
 
             {/* Accordion: Brand Blocklist Settings */}
